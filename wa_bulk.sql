@@ -8,6 +8,7 @@ CREATE TABLE wa_queue (
   message TEXT NOT NULL,
   status VARCHAR(20) DEFAULT 'pending',
   retries INT DEFAULT 0,
+  error_msg TEXT NULL,
   created_at TIMESTAMP DEFAULT NOW(),
   updated_at TIMESTAMP DEFAULT NOW()
 );
