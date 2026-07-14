@@ -22,10 +22,9 @@ export const pool = new Pool({
   user: process.env.DB_USER,
   password: process.env.DB_PASS,
   database: process.env.DB_NAME,
-  max: 10,
+  max: 60,
   idleTimeoutMillis: 30000,
   connectionTimeoutMillis: 5000,
-  // Tambahkan 👇  jika pakai postgresql
   options: '-c search_path=public'
 });
 

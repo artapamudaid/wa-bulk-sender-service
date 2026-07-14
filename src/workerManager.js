@@ -1,67 +1,21 @@
 import { Worker } from "bullmq";
-import { pool, getPendingCountForSender } from "./db.js";
+import { pool } from "./db.js";
 import axios from "axios";
-import CircuitBreaker from "opossum";
 import { redisConnection } from "./redis.js";
 import logger from "./utils/logger.js";
-import { getDLQueue, cleanupOldFailedJobs } from "./queue.js";
+import { cleanupOldFailedJobs } from "./queue.js";
 
 const activeWorkers = new Map();
-
-/**
- * Circuit breaker setup
- */
-const breakerOptions = {
-  timeout: parseInt(process.env.API_TIMEOUT) || 5000,           // timeout per request
-  errorThresholdPercentage: 50,                                  // buka circuit jika 50% request gagal
-  resetTimeout: parseInt(process.env.CIRCUIT_RESET_TIMEOUT) || 10000, // tunggu 10 detik sebelum mencoba lagi
-};
 
 if (!process.env.PRIMARY_API) {
   throw new Error("Critical configuration error: PRIMARY_API environment variable not set");
 }
 
-// Fungsi utama untuk mengirim WA
-const sendFn = async ({ apikey, sender, receiver, message }) => {
-  try {
-    const res = await axios.get(process.env.PRIMARY_API, {
-      params: {
-        api_key: apikey,
-        sender,
-        number: receiver,
-        message,
-      },
-      timeout: breakerOptions.timeout,
-    });
-    return res.data;
-  } catch (err) {
-    const errorDetails = {
-      message: err.message,
-      code: err.code,
-      status: err.response?.status,
-      url: process.env.PRIMARY_API,
-    };
-    throw new Error(`API call failed: ${JSON.stringify(errorDetails)}`);
-  }
-};
-
-// Bungkus dengan CircuitBreaker
-const breaker = new CircuitBreaker(sendFn, breakerOptions);
-
-breaker.on("open", () => {
-  logger.warn(`⚠️ Circuit breaker OPENED - API errors detected. Threshold: ${breakerOptions.errorThresholdPercentage}%, Timeout: ${breakerOptions.resetTimeout}ms`);
-});
-
-breaker.on("halfOpen", () => {
-  logger.info(`🔁 Circuit breaker HALF-OPEN - Testing API connection after ${breakerOptions.resetTimeout}ms wait`);
-});
-
-breaker.on("close", () => {
-  logger.info(`✅ Circuit breaker CLOSED - API is healthy, resuming normal operations`);
-});
+const apiTimeout = parseInt(process.env.API_TIMEOUT) || 3000;
+const primaryApi = process.env.PRIMARY_API;
 
 /**
- * Fungsi untuk mulai worker per-sender
+ * Fungsi untuk mulai worker per-sender (fire-and-forget)
  */
 export function startWorker(sender) {
   if (!sender || typeof sender !== "string") {
@@ -79,87 +33,36 @@ export function startWorker(sender) {
     async (job) => {
       const { id, receiver, apikey, message } = job.data;
 
-      try {
-        if (!id || !receiver || !apikey || !message) {
-          throw new Error(`Invalid job data: missing required fields (id: ${!!id}, receiver: ${!!receiver}, apikey: ${!!apikey}, message: ${!!message})`);
-        }
-
-        logger.info(`📤 [${sender}] Job ${id}: Sending message to ${receiver}...`);
-
-        // kirim pesan via API
-        const result = await breaker.fire({ apikey, sender, receiver, message });
-
-        // update status ke sent
-        await pool.query(
-          `UPDATE wa_queue SET status = 'sent', updated_at = NOW() WHERE id = $1`,
-          [id]
-        );
-
-        logger.info(`✅ [${sender}] Job ${id}: Successfully sent to ${receiver}`);
-
-        // cek sisa pesan pending
-        try {
-          const pendingCount = await getPendingCountForSender(sender);
-          logger.info(`📊 [${sender}] Queue status: ${pendingCount} messages remaining`);
-        } catch (countErr) {
-          logger.warn(`[${sender}] Could not fetch pending count: ${countErr.message}`);
-        }
-
-        return result;
-      } catch (err) {
-        logger.error(`❌ [${sender}] Job ${id}: Failed to send to ${receiver} - ${err.message}`);
-
-        // update status ke failed
-        try {
-          await pool.query(
-            `UPDATE wa_queue SET status = 'failed', error_msg = $2, updated_at = NOW() WHERE id = $1`,
-            [id, err.message]
-          );
-        } catch (updateErr) {
-          logger.error(`[${sender}] Job ${id}: Failed to update job status in database: ${updateErr.message}`);
-        }
-
-        throw err;
+      if (!id || !receiver || !apikey || !message) {
+        throw new Error(`Invalid job data: missing required fields`);
       }
+
+      // Fire and forget — langsung return, response di-handle async
+      sendAndForget(id, sender, receiver, apikey, message);
+
+      return { id, receiver, status: "fired" };
     },
     {  
       connection: redisConnection,
-      concurrency: parseInt(process.env.WORKER_CONCURRENCY) || 50,  // parallel jobs per sender
-      maxStalledCount: 2,   // max ulang job yang stuck
-      visibilityWindow: 30000,  // 30s visibility window
+      concurrency: parseInt(process.env.WORKER_CONCURRENCY) || 10,
+      maxStalledCount: 0,
+      visibilityWindow: 60000,
     }
   );
 
   worker.on("completed", (job) => {
-    logger.info(`🎉 [${sender}] Job ${job.id} completed successfully`);
+    logger.info(`🚀 [${sender}] Job ${job.id}: fired to ${job.data.receiver}`);
   });
 
-  /**
-   * Handle failed jobs → move ke dead-letter queue
-   */
   worker.on("failed", async (job, err) => {
-    logger.error(`💥 [${sender}] Job ${job.id} FAILED: ${job.attemptsMade} attempts made. Error: ${err.message}`);
-    
+    logger.error(`💥 [${sender}] Job ${job.id}: ${err.message}`);
     try {
-      const dlQueue = getDLQueue(sender);
-      
-      // Buat job baru di DLQ dengan info error lengkap
-      await dlQueue.add("failed-job", {
-        originalJobId: job.id,
-        jobData: job.data,
-        error: err.message,
-        errorStack: err.stack,
-        attempts: job.attemptsMade,
-        maxAttempts: job.opts.attempts,
-        failedAt: new Date().toISOString(),
-        sender,
-      }, {
-        removeOnComplete: false, // Keep untuk audit trail
-      });
-      
-      logger.info(`📍 [${sender}] Job ${job.id} moved to dead-letter queue (DLQ) after ${job.attemptsMade} failed attempts`);
-    } catch (dlErr) {
-      logger.error(`❌ [${sender}] Critical: Failed to move job ${job.id} to DLQ - ${dlErr.message}`, dlErr);
+      await pool.query(
+        `UPDATE wa_queue SET status = 'failed', error_msg = $2, updated_at = NOW() WHERE id = $1`,
+        [job.data.id, err.message]
+      );
+    } catch (updateErr) {
+      logger.error(`[${sender}] Failed to update job status: ${updateErr.message}`);
     }
   });
 
@@ -168,26 +71,76 @@ export function startWorker(sender) {
   });
 
   activeWorkers.set(sender, worker);
-  logger.info(`🚀 [${sender}] Worker started - monitoring for pending messages`);
+  logger.info(`🚀 [${sender}] Worker started (fire-and-forget)`);
   
-  // Start cleanup interval untuk DLQ (setiap 6 jam)
+  // Interval: report pending count setiap 30 detik
+  const reportInterval = setInterval(async () => {
+    try {
+      const res = await pool.query(
+        `SELECT COUNT(*) AS count FROM wa_queue WHERE sender = $1 AND status = 'pending'`,
+        [sender]
+      );
+      const pending = parseInt(res.rows[0].count, 10);
+      if (pending > 0) {
+        logger.info(`📊 [${sender}] Pending: ${pending} messages remaining`);
+      }
+    } catch (err) {
+      logger.warn(`[${sender}] Could not fetch pending count: ${err.message}`);
+    }
+  }, 30000);
+  
+  // Cleanup DLQ setiap 6 jam
   const cleanupInterval = setInterval(async () => {
     try {
-      logger.info(`🧹 [${sender}] Starting DLQ cleanup - removing jobs older than 7 days`);
-      const cleaned = await cleanupOldFailedJobs(sender, 7); // Hapus job > 7 hari
+      const cleaned = await cleanupOldFailedJobs(sender, 7);
       if (cleaned > 0) {
-        logger.info(`🧹 [${sender}] DLQ cleanup completed - ${cleaned} old jobs removed`);
+        logger.info(`🧹 [${sender}] DLQ cleanup: ${cleaned} old jobs removed`);
       }
     } catch (err) {
       logger.error(`❌ [${sender}] DLQ cleanup failed: ${err.message}`, err);
     }
-  }, 6 * 60 * 60 * 1000); // 6 jam
+  }, 6 * 60 * 60 * 1000);
 
-  // Store cleanup interval reference for potential cleanup
   if (!worker.cleanupIntervals) {
     worker.cleanupIntervals = [];
   }
-  worker.cleanupIntervals.push(cleanupInterval);
+  worker.cleanupIntervals.push(cleanupInterval, reportInterval);
+}
+
+/**
+ * Fire and forget: kirim HTTP request tanpa await.
+ * Status DB di-update asynchronously via callback.
+ */
+function sendAndForget(id, sender, receiver, apikey, message) {
+  axios.get(primaryApi, {
+    params: { api_key: apikey, sender, number: receiver, message },
+    timeout: apiTimeout,
+  }).then(async (res) => {
+    try {
+      await pool.query(
+        `UPDATE wa_queue SET status = 'sent', updated_at = NOW() WHERE id = $1`,
+        [id]
+      );
+      logger.info(`✅ [${sender}] Job ${id}: Sent to ${receiver}`);
+    } catch (dbErr) {
+      logger.error(`[${sender}] Job ${id}: DB update failed after send: ${dbErr.message}`);
+    }
+  }).catch(async (err) => {
+    try {
+      const status = err.response?.status || err.code;
+      const body = err.response?.data ? JSON.stringify(err.response.data) : '';
+      const errorMsg = status === 400
+        ? `HTTP 400 (Bad Request) — body: ${body}`
+        : `${status}: ${err.message}`;
+      await pool.query(
+        `UPDATE wa_queue SET status = 'failed', error_msg = $2, updated_at = NOW() WHERE id = $1`,
+        [id, errorMsg]
+      );
+      logger.error(`❌ [${sender}] Job ${id}: Failed to ${receiver} — ${errorMsg}`);
+    } catch (dbErr) {
+      logger.error(`[${sender}] Job ${id}: DB update failed after error: ${dbErr.message}`);
+    }
+  });
 }
 
 /**

@@ -81,8 +81,8 @@ const queueLimiter = rateLimit({
     sendCommand: (...args) => redisClient.call(...args),
   }),
   windowMs: 1000,
-  max: 50,
-  message: "Rate limit exceeded - maximum 50 queue requests per second",
+  max: 500,
+  message: "Rate limit exceeded - maximum 500 queue requests per second",
   handler: (req, res) => {
     logger.warn(`⚠️ Queue rate limit exceeded from IP: ${req.ip}`);
     res.status(429).json({
@@ -105,7 +105,7 @@ app.get("/", (req, res) => {
   res.json({
     status: "ok",
     message: "✅ WA Bulk Sender Service is running",
-    version: "1.1.4",
+    version: "1.2.1",
     timestamp: new Date().toISOString(),
   });
 });

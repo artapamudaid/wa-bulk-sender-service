@@ -8,13 +8,17 @@ const dlQueues = new Map(); // Dead-letter queues
 
 export function getQueue(sender) {
   if (!queues.has(sender)) {
-    queues.set(sender, new Queue(sender, { 
-        connection: redisConnection,
-        limiter: {
-            max: parseInt(process.env.QUEUE_MAX_PER_MIN) || 300,    // 5 msg/detik
-            duration: 60000,
-        },
-    }));
+    const limiterMax = parseInt(process.env.QUEUE_MAX_PER_MIN) || 3000;
+    const opts = { 
+      connection: redisConnection,
+    };
+    if (limiterMax > 0) {
+      opts.limiter = {
+        max: limiterMax,
+        duration: 60000,
+      };
+    }
+    queues.set(sender, new Queue(sender, opts));
   }
   return queues.get(sender);
 }
