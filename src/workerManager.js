@@ -112,8 +112,11 @@ export function startWorker(sender) {
  * Status DB di-update asynchronously via callback.
  */
 function sendAndForget(id, sender, receiver, apikey, message) {
+  const params = { api_key: apikey, sender, number: receiver, message };
+  const url = `${primaryApi}?${new URLSearchParams(params).toString()}`;
+  
   axios.get(primaryApi, {
-    params: { api_key: apikey, sender, number: receiver, message },
+    params,
     timeout: apiTimeout,
   }).then(async (res) => {
     try {
@@ -137,6 +140,7 @@ function sendAndForget(id, sender, receiver, apikey, message) {
         [id, errorMsg]
       );
       logger.error(`❌ [${sender}] Job ${id}: Failed to ${receiver} — ${errorMsg}`);
+      logger.error(`🔗 [${sender}] Failed URL: ${url}`);
     } catch (dbErr) {
       logger.error(`[${sender}] Job ${id}: DB update failed after error: ${dbErr.message}`);
     }
